@@ -8,15 +8,11 @@ on:
         required: true
         default: 'https://drive.google.com/file/d/1oiIyMeSv_-gBzHWCMPYLfjVCLW8VPfaj/view?usp=drivesdk'
         type: string
-      partition_type:
-        description: 'Тип разметки целевого телефона'
+      enable_adbd_root:
+        description: 'Включить adbd root + автологи в /cache/*.txt (положи файл adbd в корень репо)'
         required: true
-        default: 'Aonly'
-        type: choice
-        options:
-          - Aonly
-          - AB
-          - both
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -27,6 +23,9 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: Checkout репозитория (для файла adbd)
+        uses: actions/checkout@v4
+
       - name: Очистка диска (endersonmenezes/free-disk-space)
         uses: endersonmenezes/free-disk-space@v4
         with:
@@ -43,7 +42,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             git curl wget unzip zip p7zip-full tar xz-utils zstd lz4 brotli \
-            android-sdk-libsparse-utils e2fsprogs default-jre-headless \
+            android-sdk-libsparse-utils e2fsprogs attr default-jre-headless \
             python3 python3-pip python3-dev build-essential file
           if [ ! -e /usr/bin/python ]; then
             sudo ln -s /usr/bin/python3 /usr/bin/python
@@ -131,10 +130,10 @@ jobs:
           sudo mount -o loop,ro "$OUTER_IMG" "$GITHUB_WORKSPACE/mnt_outer"
 
           # Проверяем, есть ли внутри вложенный system.img
-          INNER_IMG=$(find "$GITHUB_WORKSPACE/mnt_outer" -maxdepth 2 -type f -name "system.img" | head -n1 || true)
+          INNER_IMG=$(sudo find "$GITHUB_WORKSPACE/mnt_outer" -maxdepth 2 -type f -name "system.img" | head -n1 || true)
           if [ -n "$INNER_IMG" ]; then
             echo "Обнаружен вложенный system.img: $INNER_IMG"
-            cp "$INNER_IMG" "$GITHUB_WORKSPACE/work/inner_system.img"
+            sudo cp "$INNER_IMG" "$GITHUB_WORKSPACE/work/inner_system.img"
             sudo umount "$GITHUB_WORKSPACE/mnt_outer"
             rm -f "$OUTER_IMG"
             if file "$GITHUB_WORKSPACE/work/inner_system.img" | grep -qi "sparse image"; then
@@ -157,7 +156,7 @@ jobs:
             SYS_DIR="$SYS_ROOT"
           else
             echo "ERROR: build.prop не найден внутри $SYS_ROOT"
-            ls -la "$SYS_ROOT"
+            sudo ls -la "$SYS_ROOT"
             exit 1
           fi
 
@@ -165,25 +164,114 @@ jobs:
           echo "Используем каталог: $SYS_DIR"
           df -h
 
-      - name: Сборка MIUI GSI
+      - name: Сборка MIUI GSI (Aonly)
         run: |
           cd "$GITHUB_WORKSPACE/ErfanGSIs"
-          if [ "${{ inputs.partition_type }}" = "both" ]; then
-            sudo ./make.sh "$SYS_DIR" MIUI
-          else
-            sudo ./make.sh "$SYS_DIR" MIUI "${{ inputs.partition_type }}"
-          fi
+          sudo ./make.sh "$SYS_DIR" MIUI Aonly
           ls -lh out/ output/ 2>/dev/null || true
+
+      - name: Патч adbd root и автологи в /cache/*.txt
+        if: ${{ inputs.enable_adbd_root }}
+        run: |
+          set -e
+          IMG_DIR=$( [ -d "$GITHUB_WORKSPACE/ErfanGSIs/output" ] && echo "$GITHUB_WORKSPACE/ErfanGSIs/output" || echo "$GITHUB_WORKSPACE/ErfanGSIs/out" )
+          BUILT_IMG=$(find "$IMG_DIR" -maxdepth 1 -type f -name "*.img" | head -n1)
+          if [ -z "$BUILT_IMG" ]; then
+            echo "ERROR: Готовый .img не найден в $IMG_DIR"
+            exit 1
+          fi
+          echo "Патчу образ: $BUILT_IMG"
+
+          # Увеличиваем образ на 16 МБ, чтобы точно хватило места под adbd и логи
+          sudo e2fsck -f -y "$BUILT_IMG" || true
+          sudo truncate -s +16M "$BUILT_IMG"
+          sudo resize2fs "$BUILT_IMG"
+
+          MNT="$GITHUB_WORKSPACE/mnt_patch"
+          mkdir -p "$MNT"
+          sudo mount -o loop,rw "$BUILT_IMG" "$MNT"
+
+          if [ -f "$MNT/system/build.prop" ]; then
+            TARGET_SYS="$MNT/system"
+          elif [ -f "$MNT/build.prop" ]; then
+            TARGET_SYS="$MNT"
+          else
+            echo "ERROR: build.prop не найден в собранном образе"
+            sudo umount "$MNT"
+            exit 1
+          fi
+
+          # Подменяем adbd, если файл adbd лежит в корне репозитория
+          if [ -f "$GITHUB_WORKSPACE/adbd" ]; then
+            echo "Заменяю $TARGET_SYS/bin/adbd на свой статический adbd..."
+            sudo cp -f "$GITHUB_WORKSPACE/adbd" "$TARGET_SYS/bin/adbd"
+            sudo chown 0:2000 "$TARGET_SYS/bin/adbd"
+            sudo chmod 755 "$TARGET_SYS/bin/adbd"
+            sudo setfattr -n security.selinux -v u:object_r:adbd_exec:s0 "$TARGET_SYS/bin/adbd" || true
+          else
+            echo "WARNING: Файл adbd не найден в корне репозитория — правлю только build.prop и log_dump.rc"
+          fi
+
+          # Пропы для adbd root
+          PROP="$TARGET_SYS/build.prop"
+          for key in ro.debuggable ro.secure ro.adb.secure ro.build.type service.adb.root persist.sys.usb.config persist.service.adb.enable persist.service.debuggable; do
+            sudo sed -i "/^${key}=/d" "$PROP"
+          done
+          printf '%s\n' \
+            "" \
+            "# Debug / adbd root" \
+            "ro.debuggable=1" \
+            "ro.secure=0" \
+            "ro.adb.secure=0" \
+            "ro.build.type=userdebug" \
+            "service.adb.root=1" \
+            "persist.sys.usb.config=mtp,adb" \
+            "persist.service.adb.enable=1" \
+            "persist.service.debuggable=1" \
+            | sudo tee -a "$PROP" > /dev/null
+
+          # Автосброс логов dmesg и logcat в /cache/*.txt
+          sudo mkdir -p "$TARGET_SYS/etc/init"
+          printf '%s\n' \
+            'on post-fs' \
+            '    exec - root root -- /system/bin/sh -c "dmesg > /cache/dmesg.txt 2>&1"' \
+            '' \
+            'on post-fs-data' \
+            '    start gsi_logcat' \
+            '    exec - root root -- /system/bin/sh -c "dmesg >> /cache/dmesg.txt 2>&1"' \
+            '' \
+            'on boot' \
+            '    exec - root root -- /system/bin/sh -c "dmesg >> /cache/dmesg.txt 2>&1"' \
+            '' \
+            'service gsi_logcat /system/bin/logcat -v time -f /cache/logcat.txt -r 4096 -n 2' \
+            '    user root' \
+            '    group root' \
+            '    seclabel u:r:init:s0' \
+            '    oneshot' \
+            '    disabled' \
+            | sudo tee "$TARGET_SYS/etc/init/log_dump.rc" > /dev/null
+          sudo chown 0:0 "$TARGET_SYS/etc/init/log_dump.rc"
+          sudo chmod 644 "$TARGET_SYS/etc/init/log_dump.rc"
+
+          sync
+          sudo umount "$MNT"
+          sudo e2fsck -f -y "$BUILT_IMG" || true
+          echo "Патч успешно применён!"
 
       - name: Сжатие результата
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release"
           IMG_DIR=$( [ -d "$GITHUB_WORKSPACE/ErfanGSIs/output" ] && echo "$GITHUB_WORKSPACE/ErfanGSIs/output" || echo "$GITHUB_WORKSPACE/ErfanGSIs/out" )
           cd "$IMG_DIR"
+          SUFFIX=""
+          if [ "${{ inputs.enable_adbd_root }}" = "true" ]; then
+            SUFFIX="-adbdroot"
+          fi
           for f in *.img; do
             [ -f "$f" ] || continue
-            echo "Сжимаю $f..."
-            xz -T0 -6 -c "$f" > "$GITHUB_WORKSPACE/release/${f}.xz"
+            BASE="${f%.img}"
+            echo "Сжимаю $f -> ${BASE}${SUFFIX}.img.xz ..."
+            xz -T0 -6 -c "$f" > "$GITHUB_WORKSPACE/release/${BASE}${SUFFIX}.img.xz"
           done
           ls -lh "$GITHUB_WORKSPACE/release"
 
@@ -191,5 +279,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: gsi-${{ github.run_id }}
-          name: "MIX Alpha MIUI GSI (run #${{ github.run_number }})"
+          name: "MIX Alpha MIUI GSI Aonly${{ inputs.enable_adbd_root && ' (adbd root)' || '' }} (run #${{ github.run_number }})"
           files: release/*
