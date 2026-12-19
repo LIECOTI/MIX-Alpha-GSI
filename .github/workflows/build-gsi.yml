@@ -2,10 +2,11 @@ name: Build MIX Alpha MIUI GSI
 
 on:
   workflow_dispatch:
-    inputs:
-      gdrive_url:https://drive.google.com/file/d/1oiIyMeSv_-gBzHWCMPYLfjVCLW8VPfaj/view?usp=drivesdk
+        inputs:
+        gdrive_url:
         description: 'Ссылка Google Drive на images.7z (или на system_a.img)'
         required: true
+        default: 'https://drive.google.com/file/d/1oiIyMeSv_-gBzHWCMPYLfjVCLW8VPfaj/view?usp=drivesdk'
         type: string
       partition_type:
         description: 'Тип разметки целевого телефона'
