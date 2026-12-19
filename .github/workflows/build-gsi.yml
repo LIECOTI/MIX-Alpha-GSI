@@ -181,6 +181,16 @@ jobs:
             exit 1
           fi
           echo "Патчу образ: $BUILT_IMG"
+          file "$BUILT_IMG"
+
+          # ErfanGSIs отдаёт Android sparse image -> сначала переводим в raw ext4
+          WAS_SPARSE=0
+          if file "$BUILT_IMG" | grep -qi "sparse image"; then
+            WAS_SPARSE=1
+            echo "Конвертирую sparse -> raw для патча..."
+            sudo simg2img "$BUILT_IMG" "${BUILT_IMG}.raw"
+            sudo mv -f "${BUILT_IMG}.raw" "$BUILT_IMG"
+          fi
 
           # Увеличиваем образ на 16 МБ, чтобы точно хватило места под adbd и логи
           sudo e2fsck -f -y "$BUILT_IMG" || true
@@ -256,6 +266,13 @@ jobs:
           sync
           sudo umount "$MNT"
           sudo e2fsck -f -y "$BUILT_IMG" || true
+
+          # Если изначально был sparse -> пакуем обратно в sparse
+          if [ "$WAS_SPARSE" -eq 1 ]; then
+            echo "Конвертирую обратно raw -> sparse..."
+            sudo img2simg "$BUILT_IMG" "${BUILT_IMG}.sparse"
+            sudo mv -f "${BUILT_IMG}.sparse" "$BUILT_IMG"
+          fi
           echo "Патч успешно применён!"
 
       - name: Сжатие результата
