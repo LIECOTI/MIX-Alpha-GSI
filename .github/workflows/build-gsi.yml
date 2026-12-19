@@ -1,0 +1,193 @@
+name: Build MIX Alpha MIUI GSI
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_url:https://drive.google.com/file/d/1oiIyMeSv_-gBzHWCMPYLfjVCLW8VPfaj/view?usp=drivesdk
+        description: 'Ссылка Google Drive на images.7z (или на system_a.img)'
+        required: true
+        type: string
+      partition_type:
+        description: 'Тип разметки целевого телефона'
+        required: true
+        default: 'Aonly'
+        type: choice
+        options:
+          - Aonly
+          - AB
+          - both
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Очистка диска (endersonmenezes/free-disk-space)
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: false
+          remove_swap: false
+          rm_cmd: "rmz"
+
+      - name: Установка зависимостей и Python 2
+        run: |
+          df -h
+          sudo apt-get update
+          sudo apt-get install -y \
+            git curl wget unzip zip p7zip-full tar xz-utils zstd lz4 brotli \
+            android-sdk-libsparse-utils e2fsprogs default-jre-headless \
+            python2 python3 python3-pip python3-dev build-essential file
+          if [ ! -e /usr/bin/python ]; then
+            sudo ln -s /usr/bin/python2 /usr/bin/python
+          fi
+          python3 -m pip install --upgrade pip
+          python3 -m pip install gdown backports.lzma protobuf pycryptodome requests || true
+
+      - name: Клонирование ErfanGSIs
+        run: |
+          git clone --recurse-submodules https://github.com/erfanoabdi/ErfanGSIs.git "$GITHUB_WORKSPACE/ErfanGSIs"
+          cd "$GITHUB_WORKSPACE/ErfanGSIs"
+          bash setup.sh || true
+
+      - name: Скачивание с Google Drive и извлечение system_a.img
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/work"
+          cd "$GITHUB_WORKSPACE/work"
+
+          echo "Скачиваю дамп с Google Drive..."
+          gdown --fuzzy "${{ inputs.gdrive_url }}" -O downloaded_file
+          ls -lh downloaded_file
+          file downloaded_file
+
+          MIME=$(file --mime-type -b downloaded_file)
+          case "$MIME" in
+            application/x-7z-compressed)
+              echo "Обнаружен 7Z (images.7z), достаю system*.img..."
+              7z x downloaded_file -ounpacked "*system*.img" -r || 7z x downloaded_file -ounpacked
+              rm -f downloaded_file
+              ;;
+            application/zip)
+              echo "Обнаружен ZIP, достаю system*.img..."
+              FILE_LIST=$(unzip -Z1 downloaded_file | grep -iE 'system(_a)?\.img$' || true)
+              if [ -n "$FILE_LIST" ]; then
+                unzip -j -o downloaded_file $FILE_LIST -d unpacked
+              else
+                unzip -o downloaded_file -d unpacked
+              fi
+              rm -f downloaded_file
+              ;;
+            application/zstd|application/x-zstd)
+              zstd -d downloaded_file -o unpacked_file.img
+              rm -f downloaded_file
+              ;;
+            application/x-xz)
+              xz -d -c downloaded_file > unpacked_file.img
+              rm -f downloaded_file
+              ;;
+            application/x-tar|application/gzip)
+              mkdir -p unpacked
+              tar -xf downloaded_file -C unpacked
+              rm -f downloaded_file
+              ;;
+            *)
+              mv downloaded_file unpacked_file.img
+              ;;
+          esac
+
+          # Сначала ищем system_a.img, иначе самый большой *.img
+          TARGET_IMG=$(find "$GITHUB_WORKSPACE/work" -type f -iname "system_a.img" | head -n1 || true)
+          if [ -z "$TARGET_IMG" ]; then
+            TARGET_IMG=$(find "$GITHUB_WORKSPACE/work" -type f -name "*.img" -printf "%s %p\n" | sort -nr | head -n1 | cut -d' ' -f2-)
+          fi
+          if [ -z "$TARGET_IMG" ]; then
+            echo "ERROR: .img файл не найден!"
+            ls -laR "$GITHUB_WORKSPACE/work"
+            exit 1
+          fi
+          echo "Найден образ: $TARGET_IMG"
+
+          # Если sparse -> raw
+          if file "$TARGET_IMG" | grep -qi "sparse image"; then
+            echo "Конвертирую sparse -> raw..."
+            simg2img "$TARGET_IMG" "$GITHUB_WORKSPACE/work/outer_raw.img"
+            rm -f "$TARGET_IMG"
+            OUTER_IMG="$GITHUB_WORKSPACE/work/outer_raw.img"
+          else
+            OUTER_IMG="$TARGET_IMG"
+          fi
+
+          # Монтируем внешний образ
+          mkdir -p "$GITHUB_WORKSPACE/mnt_outer"
+          sudo mount -o loop,ro "$OUTER_IMG" "$GITHUB_WORKSPACE/mnt_outer"
+
+          # Проверяем, есть ли внутри вложенный system.img
+          INNER_IMG=$(find "$GITHUB_WORKSPACE/mnt_outer" -maxdepth 2 -type f -name "system.img" | head -n1 || true)
+          if [ -n "$INNER_IMG" ]; then
+            echo "Обнаружен вложенный system.img: $INNER_IMG"
+            cp "$INNER_IMG" "$GITHUB_WORKSPACE/work/inner_system.img"
+            sudo umount "$GITHUB_WORKSPACE/mnt_outer"
+            rm -f "$OUTER_IMG"
+            if file "$GITHUB_WORKSPACE/work/inner_system.img" | grep -qi "sparse image"; then
+              simg2img "$GITHUB_WORKSPACE/work/inner_system.img" "$GITHUB_WORKSPACE/work/system_raw.img"
+              rm -f "$GITHUB_WORKSPACE/work/inner_system.img"
+            else
+              mv "$GITHUB_WORKSPACE/work/inner_system.img" "$GITHUB_WORKSPACE/work/system_raw.img"
+            fi
+            mkdir -p "$GITHUB_WORKSPACE/mnt_sys"
+            sudo mount -o loop,ro "$GITHUB_WORKSPACE/work/system_raw.img" "$GITHUB_WORKSPACE/mnt_sys"
+            SYS_ROOT="$GITHUB_WORKSPACE/mnt_sys"
+          else
+            SYS_ROOT="$GITHUB_WORKSPACE/mnt_outer"
+          fi
+
+          # Определяем system-as-root или обычный раздел
+          if [ -f "$SYS_ROOT/system/build.prop" ]; then
+            SYS_DIR="$SYS_ROOT/system"
+          elif [ -f "$SYS_ROOT/build.prop" ]; then
+            SYS_DIR="$SYS_ROOT"
+          else
+            echo "ERROR: build.prop не найден внутри $SYS_ROOT"
+            ls -la "$SYS_ROOT"
+            exit 1
+          fi
+
+          echo "SYS_DIR=$SYS_DIR" >> "$GITHUB_ENV"
+          echo "Используем каталог: $SYS_DIR"
+          df -h
+
+      - name: Сборка MIUI GSI
+        run: |
+          cd "$GITHUB_WORKSPACE/ErfanGSIs"
+          if [ "${{ inputs.partition_type }}" = "both" ]; then
+            sudo ./make.sh "$SYS_DIR" MIUI
+          else
+            sudo ./make.sh "$SYS_DIR" MIUI "${{ inputs.partition_type }}"
+          fi
+          ls -lh out/ output/ 2>/dev/null || true
+
+      - name: Сжатие результата
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          IMG_DIR=$( [ -d "$GITHUB_WORKSPACE/ErfanGSIs/output" ] && echo "$GITHUB_WORKSPACE/ErfanGSIs/output" || echo "$GITHUB_WORKSPACE/ErfanGSIs/out" )
+          cd "$IMG_DIR"
+          for f in *.img; do
+            [ -f "$f" ] || continue
+            echo "Сжимаю $f..."
+            xz -T0 -6 -c "$f" > "$GITHUB_WORKSPACE/release/${f}.xz"
+          done
+          ls -lh "$GITHUB_WORKSPACE/release"
+
+      - name: Загрузка готового GSI в GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gsi-${{ github.run_id }}
+          name: "MIX Alpha MIUI GSI (run #${{ github.run_number }})"
+          files: release/*
