@@ -1,7 +1,7 @@
 # MIX-Alpha-GSI
 This GSI Built using ErfanGSI Tool from Mix Alpha Dump
 
-Images:(Booted on MIX 2S with some patches, vendor is miroom miui 10):
+Images:(Booted on MIX 2S with some patches, vendor is Miroom MIUI 10 with magisk+permissiver):
 > [!NOTE]
 > The original screenshots were mirrored.
 
